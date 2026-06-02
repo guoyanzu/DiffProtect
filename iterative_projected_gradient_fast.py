@@ -33,7 +33,7 @@ from advertorch.utils import normalize_by_pnorm
 def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
                       T=20, T_enc=50, start_t=20, attack_iter=1, attack_inf_iter=1, repeat_times=1, cnt_skip=0, delta_init=None, minimize=False, ord=np.inf,
                       clip_min=0.0, clip_max=1.0, alpha=1., lam=0.,
-                      l1_sparsity=None, parse=None, parse_map=None, loss_parse_fn=None, vis_full=False, combine=False, target=None):
+                      l1_sparsity=None, parse=None, parse_map=None, penalty_map=None, loss_parse_fn=None, vis_full=False, combine=False, target=None):
     """
     Iteratively maximize the loss over the input. It is a shared method for
     iterative attacks including IterativeGradientSign, LinfPGD, etc.
@@ -174,9 +174,9 @@ def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
                 if parse is not None:
                     parse_map_x = parse(x)[0]
                     if minimize:
-                        loss = loss_fn(outputs, yvar) + lam * loss_parse_fn(parse_map_x, parse_map)
+                        loss = loss_fn(outputs, yvar) + lam * loss_parse_fn(parse_map_x, parse_map, penalty_map)
                     else:
-                        loss = loss_fn(outputs, yvar) - lam * loss_parse_fn(parse_map_x, parse_map)
+                        loss = loss_fn(outputs, yvar) - lam * loss_parse_fn(parse_map_x, parse_map, penalty_map)
                     # loss = loss_fn(outputs, yvar)
                     # print(loss_fn(outputs, yvar).item())
                     # print(loss_fn(outputs, yvar).item(), loss_parse_fn(parse_map_x, parse_map).item())
@@ -328,7 +328,7 @@ class PGDAttack(Attack, LabelMixin):
         assert is_float_or_torch_tensor(self.eps_iter)
         assert is_float_or_torch_tensor(self.eps)
 
-    def perturb(self, z, y, x, parse_map=None, target=None):
+    def perturb(self, z, y, x, parse_map=None, penalty_map=None, target=None):
         """
         Given examples (x, y), returns their adversarial counterparts with
         an attack length of eps.
@@ -357,7 +357,7 @@ class PGDAttack(Attack, LabelMixin):
             loss_fn=self.loss_fn, minimize=self.targeted,
             ord=self.ord, clip_min=self.clip_min,
             clip_max=self.clip_max, delta_init=delta,
-            l1_sparsity=self.l1_sparsity, T=self.T_atk, parse=self.parse, parse_map=parse_map,
+            l1_sparsity=self.l1_sparsity, T=self.T_atk, parse=self.parse, parse_map=parse_map, penalty_map=penalty_map,
             loss_parse_fn=self.loss_parse_fn, T_enc=self.T_enc, start_t=self.start_t, attack_iter=self.attack_iter,
             attack_inf_iter=self.attack_inf_iter, repeat_times=self.repeat_times, cnt_skip=self.cnt_skip, lam=self.lam, vis_full=self.vis_full,
             combine=self.combine, target=target

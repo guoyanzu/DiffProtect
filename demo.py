@@ -169,6 +169,19 @@ def generate(args):
             parse_map = parse_map.squeeze(0).argmax(0).unsqueeze(0).detach()
 
             parse_map[parse_map == 17] = 0  # denote hair as background, which we ignore in the loss
+            
+            # =============== 【新增注意力加权逻辑】 ===============
+            # 基础惩罚值设为 5.0（低权重 0.2 区间，极度严苛的约束）
+            penalty_map = torch.ones_like(parse_map, dtype=torch.float32) * 5.0
+            
+            # 中等权重区 (W=0.8)：眉毛 (2, 3)，惩罚值为 1/0.8 = 1.25
+            for cls_idx in [2, 3]:
+                penalty_map[parse_map == cls_idx] = 1.25
+                
+            # 高权重核心区 (W=1.0)：眼睛(4,5)、鼻子(10)、嘴巴(11,12,13)
+            for cls_idx in [4, 5, 10, 11, 12, 13]:
+                penalty_map[parse_map == cls_idx] = 1.0
+            # ==============================================
 
         # encode images
         cond = model.encode(src_img)
@@ -179,9 +192,9 @@ def generate(args):
 
         if lam > 0:
             if vis_full:
-                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map)
+                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map)
             else:
-                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map)
+                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map)
         else:
             if vis_full:
                 z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT)

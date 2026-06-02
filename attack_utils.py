@@ -75,9 +75,29 @@ class OhemCELoss(nn.Module):
         self.ignore_lb = ignore_lb
         self.criteria = nn.CrossEntropyLoss(ignore_index=ignore_lb, reduction='none')
 
-    def forward(self, logits, labels):
+    def forward(self, logits, labels, penalty_map=None):
         N, C, H, W = logits.size()
         loss = self.criteria(logits, labels).view(-1)
+        
+        # === 新增逻辑：引入空间注意力权重 ===
+        if penalty_map is not None:
+            loss = loss * penalty_map.view(-1)
+        # ==================================
+            
+        loss, _ = torch.sort(loss, descending=True)
+        if loss[self.n_min] > self.thresh:
+            loss = loss[loss>self.thresh]
+        else:
+            loss = loss[:self.n_min]
+        return torch.mean(loss)
+    
+    def forward(self, logits, labels, penalty_map=None):
+        N, C, H, W = logits.size()
+        loss = self.criteria(logits, labels).view(-1)
+        
+        if penalty_map is not None:
+            loss = loss * penalty_map.view(-1)
+            
         loss, _ = torch.sort(loss, descending=True)
         if loss[self.n_min] > self.thresh:
             loss = loss[loss>self.thresh]
