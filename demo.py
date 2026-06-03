@@ -317,7 +317,7 @@ if __name__ == '__main__':
     parser.add_argument("--model_path", default="checkpoints/G.pth", help="model for loading")
     parser.add_argument("--test_model_names", nargs='+', default=['mobile_face'], help="model for testing")
     parser.add_argument("--model_names", nargs='+', default=['ir152', 'irse50', 'facenet'], help="model for attacking")
-    parser.add_argument("--eps", type=float, default=0.02, help="latent attack budget")
+    parser.add_argument("--eps", type=float, default=0.03, help="latent attack budget")
     parser.add_argument("--iter", type=int, default=50, help="Attack iterations (Global loop)")
     parser.add_argument("--T_enc", type=int, default=100, help="DDIM steps during image encoding")
     parser.add_argument("--T_atk", type=int, default=5, help="DDIM steps during attack")
