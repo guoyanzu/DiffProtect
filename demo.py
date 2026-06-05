@@ -170,17 +170,17 @@ def generate(args):
 
             parse_map[parse_map == 17] = 0  # denote hair as background, which we ignore in the loss
             
-            # =============== 【新增注意力加权逻辑】 ===============
-            # 基础惩罚值设为 5.0（低权重 0.2 区间，极度严苛的约束）
-            penalty_map = torch.ones_like(parse_map, dtype=torch.float32) * 5.0
+            # =============== 【极端火力集中逻辑】 ===============
+            # 基础惩罚值设为 2.0（脸部轮廓、皮肤、背景，保持两倍严防死守）
+            penalty_map = torch.ones_like(parse_map, dtype=torch.float32) * 2.0
             
-            # 中等权重区 (W=0.8)：眉毛 (2, 3)，惩罚值为 1/0.8 = 1.25
+            # 中等惩罚：眉毛 (2, 3) 设为 0.5
             for cls_idx in [2, 3]:
-                penalty_map[parse_map == cls_idx] = 1.25
+                penalty_map[parse_map == cls_idx] = 0.5
                 
-            # 高权重核心区 (W=1.0)：眼睛(4,5)、鼻子(10)、嘴巴(11,12,13)
+            # 大幅降级！高权重核心区：眼睛(4,5)、鼻子(10)、嘴巴(11,12,13)
             for cls_idx in [4, 5, 10, 11, 12, 13]:
-                penalty_map[parse_map == cls_idx] = 1.0
+                penalty_map[parse_map == cls_idx] = 0.05  # 仅保留极其微弱的约束，放开手脚
             # ==============================================
 
         # encode images
@@ -330,7 +330,7 @@ if __name__ == '__main__':
     parser.add_argument("--model_path", default="checkpoints/G.pth", help="model for loading")
     parser.add_argument("--test_model_names", nargs='+', default=['mobile_face'], help="model for testing")
     parser.add_argument("--model_names", nargs='+', default=['ir152', 'irse50', 'facenet'], help="model for attacking")
-    parser.add_argument("--eps", type=float, default=0.02, help="latent attack budget")
+    parser.add_argument("--eps", type=float, default=0.03, help="latent attack budget")
     parser.add_argument("--iter", type=int, default=50, help="Attack iterations (Global loop)")
     parser.add_argument("--T_enc", type=int, default=100, help="DDIM steps during image encoding")
     parser.add_argument("--T_atk", type=int, default=5, help="DDIM steps during attack")
