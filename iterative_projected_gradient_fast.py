@@ -33,7 +33,8 @@ from advertorch.utils import normalize_by_pnorm
 def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
                       T=20, T_enc=50, start_t=20, attack_iter=1, attack_inf_iter=1, repeat_times=1, cnt_skip=0, delta_init=None, minimize=False, ord=np.inf,
                       clip_min=0.0, clip_max=1.0, alpha=1., lam=0.,
-                      l1_sparsity=None, parse=None, parse_map=None, penalty_map=None, loss_parse_fn=None, vis_full=False, combine=False, target=None):
+                      l1_sparsity=None, parse=None, parse_map=None, penalty_map=None, loss_parse_fn=None, vis_full=False, combine=False, target=None,
+                      z_importance_mode=0):
     """
     Iteratively maximize the loss over the input. It is a shared method for
     iterative attacks including IterativeGradientSign, LinfPGD, etc.
@@ -68,12 +69,17 @@ def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
     # print(xT.size())
     delta.requires_grad_()
     indices = list(range(T))[::-1]  # [T-1, T-2, ..., 0]
-    # print(nb_iter, T, start_t)
-    # indices = list(range(T_enc))[::-1]  # [T-1, T-2, ..., 0]
-    # xT_start = xT.clone().detach()
-    # xT_list = xT.clone().detach()
-    # xT_start = xT_list[start_t-1].clone().detach()
-    # xT = xT_start.clone().detach()
+
+    # ========== 方案 A：z 维度重要性累积（在线梯度幅值） ==========
+    # z_importance_mode=0: uniform（原始行为）
+    # z_importance_mode=1: 累积 |grad| 作为 per-dimension 重要性权重
+    if z_importance_mode == 1:
+        grad_accum = torch.zeros_like(delta)       # 累积梯度幅值
+        z_importance = torch.ones_like(delta)       # 初始 uniform
+        print(f"[Importance] Mode 1 (online grad), z dims: {delta.size(1)}")
+    else:
+        z_importance = None
+    # ============================================================
 
     # alpha = 0.3
     assert start_t <= T
@@ -191,6 +197,14 @@ def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
                 loss.backward()
                 # loss.backward(retain_graph=True)
 
+                # ========== 方案 A：累积梯度幅值，每 5 步更新 per-dim 重要性 ==========
+                if z_importance_mode == 1:
+                    grad_accum += delta.grad.data.abs()
+                    if (j + 1) % 5 == 0:
+                        z_importance = grad_accum / (grad_accum.sum() + 1e-8)
+                        z_importance = z_importance * delta.size(1)  # mean=1
+                # ================================================================
+
 
                 if cnt <= 0:
                     if lam > 0:
@@ -208,9 +222,19 @@ def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
                     delta_old = delta.data
 
                     if ord == np.inf:
-                        grad_sign = delta.grad.data.sign()
-                        delta.data = delta.data + batch_multiply(eps_iter, grad_sign)
-                        delta.data = batch_clamp(eps, delta.data)
+                        # ===== 方案 A：per-dimension 扰动预算分配 =====
+                        if z_importance_mode == 1 and z_importance is not None:
+                            eps_iter_w = eps_iter * z_importance   # per-dim 步长
+                            eps_w = eps * z_importance             # per-dim 预算上限
+                            grad_sign = delta.grad.data.sign()
+                            delta.data = delta.data + eps_iter_w * grad_sign
+                            # torch.clamp 老版本不支持 tensor → 用 min/max
+                            delta.data = torch.max(torch.min(delta.data, eps_w), -eps_w)
+                        else:
+                            grad_sign = delta.grad.data.sign()
+                            delta.data = delta.data + batch_multiply(eps_iter, grad_sign)
+                            delta.data = batch_clamp(eps, delta.data)
+                        # =============================================
                         delta.data = clamp(xvar.data + delta.data, clip_min, clip_max
                                            ) - xvar.data
 
@@ -293,7 +317,8 @@ class PGDAttack(Attack, LabelMixin):
             self, predict, loss_fn=None, loss_parse_fn=None, eps=0.3, nb_iter=40,
             eps_iter=0.01, rand_init=True, clip_min=0., clip_max=1.,
             ord=np.inf, l1_sparsity=None, targeted=False, parse=None, T_enc=50, T_atk=20,
-            start_t=20, attack_iter=1, attack_inf_iter=1, repeat_times=1, cnt_skip=0, lam=0., vis_full=False, combine=False):
+            start_t=20, attack_iter=1, attack_inf_iter=1, repeat_times=1, cnt_skip=0, lam=0., vis_full=False, combine=False,
+            z_importance_mode=0):
         """
         Create an instance of the PGDAttack.
 
@@ -317,6 +342,7 @@ class PGDAttack(Attack, LabelMixin):
         self.lam = lam
         self.vis_full = vis_full
         self.combine = combine
+        self.z_importance_mode = z_importance_mode
 
         if self.loss_fn is None:
             self.loss_fn = nn.CrossEntropyLoss(reduction="sum")
@@ -360,7 +386,8 @@ class PGDAttack(Attack, LabelMixin):
             l1_sparsity=self.l1_sparsity, T=self.T_atk, parse=self.parse, parse_map=parse_map, penalty_map=penalty_map,
             loss_parse_fn=self.loss_parse_fn, T_enc=self.T_enc, start_t=self.start_t, attack_iter=self.attack_iter,
             attack_inf_iter=self.attack_inf_iter, repeat_times=self.repeat_times, cnt_skip=self.cnt_skip, lam=self.lam, vis_full=self.vis_full,
-            combine=self.combine, target=target
+            combine=self.combine, target=target,
+            z_importance_mode=self.z_importance_mode
         )
         if self.vis_full:
             return rval[0].data, rval[1].data, rval[2]

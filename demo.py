@@ -99,6 +99,7 @@ def generate(args):
     cnt_skip = args.cnt_skip
     lam = args.lam
     vis_full = args.vis_full
+    z_importance_mode = args.z_importance_mode
 
     # set up FR models
     model_names = args.model_names # ['ir152', 'irse50', 'facenet']
@@ -144,7 +145,8 @@ def generate(args):
                               rand_init=False,
                               loss_parse_fn=loss_parse_fn,
                               parse=net_parse,
-                              vis_full = args.vis_full)
+                              vis_full = args.vis_full,
+                              z_importance_mode=z_importance_mode)
 
     # Target embedding
     target = read_img(args.target_path, 0., 1., 'cuda')
@@ -330,7 +332,7 @@ if __name__ == '__main__':
     parser.add_argument("--model_path", default="checkpoints/G.pth", help="model for loading")
     parser.add_argument("--test_model_names", nargs='+', default=['mobile_face'], help="model for testing")
     parser.add_argument("--model_names", nargs='+', default=['ir152', 'irse50', 'facenet'], help="model for attacking")
-    parser.add_argument("--eps", type=float, default=0.03, help="latent attack budget")
+    parser.add_argument("--eps", type=float, default=0.02, help="latent attack budget")
     parser.add_argument("--iter", type=int, default=50, help="Attack iterations (Global loop)")
     parser.add_argument("--T_enc", type=int, default=100, help="DDIM steps during image encoding")
     parser.add_argument("--T_atk", type=int, default=5, help="DDIM steps during attack")
@@ -341,6 +343,8 @@ if __name__ == '__main__':
     parser.add_argument("--repeat_times", type=int, default=1, help="number of repeatance of attack inference and attack steps ")
     parser.add_argument("--cnt_skip", type=int, default=0, help="number of skip of attack inference and attack steps ")
     parser.add_argument("--lam", type=float, default=0., help="hyperparameter of face parsing ")
+    parser.add_argument("--z_importance_mode", type=int, default=0,
+                        help="z-dim importance mode: 0=uniform (original), 1=online gradient magnitude")
     parser.add_argument("--vis_full", action='store_true', default=False,
                         help="compare with other method")
 
@@ -352,7 +356,7 @@ if __name__ == '__main__':
     test_models_str = "_".join(args.test_model_names)
     args.save_path = os.path.join(args.save_path,
                                   f"save_eps{args.eps}_Tenc{args.T_enc}_iter{args.iter}_Tatk{args.T_atk}_Tstart{args.start_t}_Tinf{args.T_inf}"
-                                  f"_atk{args.attack_iter}_atkinf{args.attack_inf_iter}_repeat{args.repeat_times}_skip{args.cnt_skip}_lam{args.lam}_testOn_{test_models_str}")
+                                  f"_atk{args.attack_iter}_atkinf{args.attack_inf_iter}_repeat{args.repeat_times}_skip{args.cnt_skip}_lam{args.lam}_zimp{args.z_importance_mode}_testOn_{test_models_str}")
 
     generate(args)
     attack_local_models(args, attack=False)
