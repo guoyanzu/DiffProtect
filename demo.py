@@ -114,12 +114,16 @@ def generate(args):
     model.ema_model.cuda()
 
     # set up face parsing model
-    if lam > 0:
+    # lam > 0 或 z_importance_mode in (2, 3) 时都需要 face parsing
+    if lam > 0 or z_importance_mode in (2, 3):
         net_parse = BiSeNet(n_classes=19)
         net_parse.load_state_dict(torch.load('./external/face_makeup/cp/79999_iter.pth'))
         net_parse.cuda()
         net_parse.eval()
-        loss_parse_fn = OhemCELoss(thresh=0.7, n_min=256 * 256 // 16, ignore_lb=0)
+        if lam > 0:
+            loss_parse_fn = OhemCELoss(thresh=0.7, n_min=256 * 256 // 16, ignore_lb=0)
+        else:
+            loss_parse_fn = None
     else:
         loss_parse_fn = None
         net_parse = None
@@ -143,8 +147,8 @@ def generate(args):
                               clip_max=1e6,
                               targeted=True,
                               rand_init=False,
-                              loss_parse_fn=loss_parse_fn,
-                              parse=net_parse,
+                              loss_parse_fn=loss_parse_fn if lam > 0 else None,
+                              parse=net_parse if lam > 0 else None,  # mode 2 时 net_parse 仅用于 Jacobian 分析，不在攻击循环中使用
                               vis_full = args.vis_full,
                               z_importance_mode=z_importance_mode)
 
@@ -192,16 +196,54 @@ def generate(args):
 
         xT = xT_all[start_t * (T_enc // T_atk) - 1]  # Make the stocastic noise consitent from the encoding step to the attack step
 
+        # ========== 方案 B/C：Face Parsing Jacobian 分析 ==========
+        # 用 decoder Jacobian 找出哪些 z 维度控制关键面部区域（眼鼻嘴等）
+        # mode 2: 纯静态重要性
+        # mode 3: 作为先验，与在线梯度混合
+        if z_importance_mode in (2, 3):
+            # 获取源图 face parsing
+            parse_map_j = net_parse((src_img + 1) / 2)[0]
+            parse_map_j_label = parse_map_j.squeeze(0).argmax(0).unsqueeze(0).detach()
+
+            # 关键面部区域 (BiSeNet classes)
+            # 2,3:眉毛  4,5:眼睛  10:鼻子  11,12,13:嘴巴
+            KEY_CLASSES = [2, 3, 4, 5, 10, 11, 12, 13]
+            key_mask = torch.zeros_like(parse_map_j_label, dtype=torch.float32)
+            for cls in KEY_CLASSES:
+                key_mask[parse_map_j_label == cls] = 1.0
+
+            # 用较小 T 做快速近似解码，节省计算
+            z_for_j = cond.clone().detach().requires_grad_(True)
+            xT_for_j = xT_all[-1]  # 纯噪声起点
+            image_approx = model.render(xT_for_j, z_for_j, T=10)
+
+            # Face parsing on approximate decoded image
+            parse_logits = net_parse(image_approx)[0]  # [1, 19, H, W]
+
+            # Cross-entropy loss only on key regions
+            ce_loss = F.cross_entropy(parse_logits, parse_map_j_label, reduction='none')  # [1, H, W]
+            ce_key = (ce_loss * key_mask).sum() / (key_mask.sum() + 1e-8)
+
+            # Backprop through decoder to get per-dim sensitivity
+            grad_parse = torch.autograd.grad(ce_key, z_for_j,
+                                             retain_graph=False,
+                                             create_graph=False)[0]  # [1, 512]
+            z_importance = grad_parse.abs().detach()
+            z_importance = z_importance / (z_importance.sum() + 1e-8) * cond.size(1)  # mean=1
+        else:
+            z_importance = None
+        # ======================================================
+
         if lam > 0:
             if vis_full:
-                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map)
+                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map, z_importance_init=z_importance)
             else:
-                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map)
+                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map, z_importance_init=z_importance)
         else:
             if vis_full:
-                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT)
+                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT, z_importance_init=z_importance)
             else:
-                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT)
+                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT, z_importance_init=z_importance)
 
         # reconstruct adv images
         xT = xT_all[-1]

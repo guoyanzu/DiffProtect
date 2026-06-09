@@ -34,7 +34,7 @@ def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
                       T=20, T_enc=50, start_t=20, attack_iter=1, attack_inf_iter=1, repeat_times=1, cnt_skip=0, delta_init=None, minimize=False, ord=np.inf,
                       clip_min=0.0, clip_max=1.0, alpha=1., lam=0.,
                       l1_sparsity=None, parse=None, parse_map=None, penalty_map=None, loss_parse_fn=None, vis_full=False, combine=False, target=None,
-                      z_importance_mode=0):
+                      z_importance_mode=0, z_importance_init=None):
     """
     Iteratively maximize the loss over the input. It is a shared method for
     iterative attacks including IterativeGradientSign, LinfPGD, etc.
@@ -70,16 +70,26 @@ def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
     delta.requires_grad_()
     indices = list(range(T))[::-1]  # [T-1, T-2, ..., 0]
 
-    # ========== 方案 A：z 维度重要性累积（在线梯度幅值） ==========
+    # ========== 方案 A/B/C：z 维度重要性 ==========
     # z_importance_mode=0: uniform（原始行为）
-    # z_importance_mode=1: 累积 |grad| 作为 per-dimension 重要性权重
+    # z_importance_mode=1: 累积 |grad| 作为 per-dimension 重要性权重（在线）
+    # z_importance_mode=2: 外部传入静态重要性（face parsing Jacobian，离线计算）
+    # z_importance_mode=3: 混合 = Jacobian 先验 + 在线梯度累积（方案 A+B 结合）
     if z_importance_mode == 1:
         grad_accum = torch.zeros_like(delta)       # 累积梯度幅值
         z_importance = torch.ones_like(delta)       # 初始 uniform
         print(f"[Importance] Mode 1 (online grad), z dims: {delta.size(1)}")
+    elif z_importance_mode == 2 and z_importance_init is not None:
+        z_importance = z_importance_init            # 外部预计算的静态重要性
+        print(f"[Importance] Mode 2 (parse Jacobian), z dims: {delta.size(1)}")
+    elif z_importance_mode == 3 and z_importance_init is not None:
+        z_importance_jacob = z_importance_init      # 保存 Jacobian 先验
+        grad_accum = torch.zeros_like(delta)        # 累积梯度幅值
+        z_importance = z_importance_jacob.clone()   # 从先验开始
+        print(f"[Importance] Mode 3 (hybrid), z dims: {delta.size(1)}")
     else:
         z_importance = None
-    # ============================================================
+    # ==========================================
 
     # alpha = 0.3
     assert start_t <= T
@@ -197,13 +207,19 @@ def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
                 loss.backward()
                 # loss.backward(retain_graph=True)
 
-                # ========== 方案 A：累积梯度幅值，每 5 步更新 per-dim 重要性 ==========
-                if z_importance_mode == 1:
+                # ====== 方案 A/C (mode 1/3)：累积梯度幅值，每 5 步更新 ======
+                # mode 1: 纯在线梯度
+                # mode 3: Jacobian 先验 + 在线梯度混合
+                if z_importance_mode == 1 or z_importance_mode == 3:
                     grad_accum += delta.grad.data.abs()
                     if (j + 1) % 5 == 0:
-                        z_importance = grad_accum / (grad_accum.sum() + 1e-8)
-                        z_importance = z_importance * delta.size(1)  # mean=1
-                # ================================================================
+                        online_imp = grad_accum / (grad_accum.sum() + 1e-8) * delta.size(1)
+                        if z_importance_mode == 3:
+                            # 混合：保留 50% 结构先验 + 50% 攻击信号
+                            z_importance = 0.5 * z_importance_jacob + 0.5 * online_imp
+                        else:
+                            z_importance = online_imp
+                # ===========================================================
 
 
                 if cnt <= 0:
@@ -222,8 +238,8 @@ def perturb_iterative(xvar, yvar, xT, predict, nb_iter, eps, eps_iter, loss_fn,
                     delta_old = delta.data
 
                     if ord == np.inf:
-                        # ===== 方案 A：per-dimension 扰动预算分配 =====
-                        if z_importance_mode == 1 and z_importance is not None:
+                        # ===== 方案 A/B：per-dimension 扰动预算分配 =====
+                        if z_importance_mode >= 1 and z_importance is not None:
                             eps_iter_w = eps_iter * z_importance   # per-dim 步长
                             eps_w = eps * z_importance             # per-dim 预算上限
                             grad_sign = delta.grad.data.sign()
@@ -354,7 +370,8 @@ class PGDAttack(Attack, LabelMixin):
         assert is_float_or_torch_tensor(self.eps_iter)
         assert is_float_or_torch_tensor(self.eps)
 
-    def perturb(self, z, y, x, parse_map=None, penalty_map=None, target=None):
+    def perturb(self, z, y, x, parse_map=None, penalty_map=None, target=None,
+                z_importance_init=None):
         """
         Given examples (x, y), returns their adversarial counterparts with
         an attack length of eps.
@@ -387,7 +404,8 @@ class PGDAttack(Attack, LabelMixin):
             loss_parse_fn=self.loss_parse_fn, T_enc=self.T_enc, start_t=self.start_t, attack_iter=self.attack_iter,
             attack_inf_iter=self.attack_inf_iter, repeat_times=self.repeat_times, cnt_skip=self.cnt_skip, lam=self.lam, vis_full=self.vis_full,
             combine=self.combine, target=target,
-            z_importance_mode=self.z_importance_mode
+            z_importance_mode=self.z_importance_mode,
+            z_importance_init=z_importance_init
         )
         if self.vis_full:
             return rval[0].data, rval[1].data, rval[2]
