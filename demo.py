@@ -114,12 +114,16 @@ def generate(args):
     model.ema_model.cuda()
 
     # set up face parsing model
-    if lam > 0:
+    # lam > 0: semantic regularization (attack loop). modes 2/3: Jacobian analysis (one-time)
+    if lam > 0 or z_importance_mode in (2, 3):
         net_parse = BiSeNet(n_classes=19)
         net_parse.load_state_dict(torch.load('./external/face_makeup/cp/79999_iter.pth'))
         net_parse.cuda()
         net_parse.eval()
-        loss_parse_fn = OhemCELoss(thresh=0.7, n_min=256 * 256 // 16, ignore_lb=0)
+        if lam > 0:
+            loss_parse_fn = OhemCELoss(thresh=0.7, n_min=256 * 256 // 16, ignore_lb=0)
+        else:
+            loss_parse_fn = None
     else:
         loss_parse_fn = None
         net_parse = None
@@ -144,7 +148,7 @@ def generate(args):
                               targeted=True,
                               rand_init=False,
                               loss_parse_fn=loss_parse_fn,
-                              parse=net_parse,
+                              parse=net_parse if lam > 0 else None,
                               vis_full = args.vis_full,
                               z_importance_mode=z_importance_mode)
 
@@ -192,16 +196,62 @@ def generate(args):
 
         xT = xT_all[start_t * (T_enc // T_atk) - 1]  # Make the stocastic noise consitent from the encoding step to the attack step
 
+        # ========== z-dim importance initialization (modes 2/3/4) ==========
+        # mode 2: face-parsing Jacobian (static)
+        # mode 3: Jacobian prior (blended with online grad inside attacker)
+        # mode 4: universal identity subspace (precomputed offline)
+        if z_importance_mode in (2, 3):
+            # --- Face Parsing Jacobian analysis (one-time, per image) ---
+            parse_map_j = net_parse((src_img + 1) / 2)[0]
+            parse_map_j_label = parse_map_j.squeeze(0).argmax(0).unsqueeze(0).detach()
+
+            # key facial regions (BiSeNet: 2,3=eyebrows 4,5=eyes 10=nose 11,12,13=mouth)
+            KEY_CLASSES = [2, 3, 4, 5, 10, 11, 12, 13]
+            key_mask = torch.zeros_like(parse_map_j_label, dtype=torch.float32)
+            for cls in KEY_CLASSES:
+                key_mask[parse_map_j_label == cls] = 1.0
+
+            # approximate decode with small T for efficiency
+            z_for_j = cond.clone().detach().requires_grad_(True)
+            xT_for_j = xT_all[-1]
+            image_approx = model.render(xT_for_j, z_for_j, T=10)
+
+            # CE loss on key facial regions only
+            parse_logits = net_parse(image_approx)[0]  # [1, 19, H, W]
+            ce_loss = F.cross_entropy(parse_logits, parse_map_j_label, reduction='none')
+            ce_key = (ce_loss * key_mask).sum() / (key_mask.sum() + 1e-8)
+
+            # ∂(key-region parse loss)/∂z = per-dim sensitivity to facial structure
+            grad_parse = torch.autograd.grad(ce_key, z_for_j,
+                                             retain_graph=False,
+                                             create_graph=False)[0]  # [1, 512]
+            z_importance = grad_parse.abs().detach()
+            z_importance = z_importance / (z_importance.sum() + 1e-8) * cond.size(1)  # mean=1
+        elif z_importance_mode == 4:
+            # --- Universal identity subspace (precomputed) ---
+            universal_imp = torch.load(args.universal_importance_path, map_location='cpu')
+            z_importance = universal_imp.to(src_img.device).unsqueeze(0)  # [1, 512]
+        else:
+            z_importance = None
+        # ==================================================================
+
         if lam > 0:
             if vis_full:
-                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map)
+                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map, z_importance_init=z_importance)
             else:
-                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map)
+                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT, parse_map=parse_map, penalty_map=penalty_map, z_importance_init=z_importance)
         else:
             if vis_full:
-                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT)
+                z_adv, adv_img, img_list = test_attacker.perturb(cond, target_embeding, xT, z_importance_init=z_importance)
             else:
-                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT)
+                z_adv, adv_img = test_attacker.perturb(cond, target_embeding, xT, z_importance_init=z_importance)
+
+        # save per-image importance for offline universal-subspace computation (mode 1)
+        if z_importance_mode == 1 and args.save_importance:
+            imp_dir = os.path.join(args.save_importance_dir, 'importance')
+            os.makedirs(imp_dir, exist_ok=True)
+            imp_save_path = os.path.join(imp_dir, source_name.replace('.png', '.pt'))
+            torch.save(test_attacker.last_z_importance.cpu(), imp_save_path)
 
         # reconstruct adv images
         xT = xT_all[-1]
@@ -344,7 +394,13 @@ if __name__ == '__main__':
     parser.add_argument("--cnt_skip", type=int, default=0, help="number of skip of attack inference and attack steps ")
     parser.add_argument("--lam", type=float, default=0., help="hyperparameter of face parsing ")
     parser.add_argument("--z_importance_mode", type=int, default=0,
-                        help="z-dim importance mode: 0=uniform (original), 1=online gradient magnitude")
+                        help="z-dim importance: 0=uniform, 1=online grad, 2=parse Jacobian, 3=hybrid, 4=universal subspace")
+    parser.add_argument("--save_importance", action='store_true', default=False,
+                        help="save per-image z_importance (mode 1) for offline universal-subspace computation")
+    parser.add_argument("--save_importance_dir", type=str, default="./output/importance_collect",
+                        help="directory to save importance vectors when --save_importance is used")
+    parser.add_argument("--universal_importance_path", type=str, default="./output/universal_importance.pt",
+                        help="path to precomputed universal importance .pt file (for mode 4)")
     parser.add_argument("--vis_full", action='store_true', default=False,
                         help="compare with other method")
 
